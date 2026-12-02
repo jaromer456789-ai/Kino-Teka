@@ -1,1 +1,48 @@
 
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <title>КиноТека</title>
+    <style>
+        body {
+            background: #101827;
+            color: white;
+            font-family: Arial;
+            padding: 30px;
+        }
+
+        .movie {
+            background: #24334d;
+            padding: 20px;
+            margin: 15px;
+            border-radius: 12px;
+            display: inline-block;
+        }
+
+        h1 { color: #82a4ff; }
+    </style>
+</head>
+<body>
+
+<h1>🎬 КиноТека</h1>
+<p>Каталог фильмов и сериалов</p>
+
+<h2>Наши фильмы</h2>
+
+{% for movie in movies %}
+<div class="movie">
+    <h3>{{ movie.title }}</h3>
+    <p>Жанр: {{ movie.genre }}</p>
+    <p>Год: {{ movie.year }}</p>
+    <p>Рейтинг: {{ movie.rating }}</p>
+</div>
+{% endfor %}
+
+<p><a href="/docs" style="color:lightblue">
+    Открыть Swagger API
+</a></p>
+
+</body>
+</html>
+
