@@ -1,0 +1,401 @@
+
+import sqlite3
+import bcrypt
+from datetime import datetime, timedelta, timezone
+from typing import Optional
+
+from fastapi import FastAPI, HTTPException, Depends, Request
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from fastapi.responses import HTMLResponse
+from fastapi.templating import Jinja2Templates
+from jose import jwt, JWTError
+from pydantic import BaseModel, Field
+
+app = FastAPI(title="КиноТека")
+templates = Jinja2Templates(directory="templates")
+
+SECRET_KEY = "my_secret_key_kinoteka"
+ALGORITHM = "HS256"
+security = HTTPBearer(auto_error=False)
+
+
+# БАЗА ДАННЫХ
+
+def get_db():
+    conn = sqlite3.connect("kinoteka.db")
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
+
+
+def init_db():
+    with get_db() as conn:
+        conn.execute("""
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT UNIQUE NOT NULL,
+            password_hash BLOB NOT NULL
+        )
+        """)
+
+        conn.execute("""
+        CREATE TABLE IF NOT EXISTS movies (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL,
+            genre TEXT NOT NULL,
+            year INTEGER NOT NULL,
+            rating REAL DEFAULT 0
+        )
+        """)
+
+        conn.execute("""
+        CREATE TABLE IF NOT EXISTS watchlist (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            movie_id INTEGER NOT NULL,
+            watched BOOLEAN DEFAULT 0,
+            UNIQUE(user_id, movie_id),
+            FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE,
+            FOREIGN KEY(movie_id) REFERENCES movies(id) ON DELETE CASCADE
+        )
+        """)
+
+        count = conn.execute(
+            "SELECT COUNT(*) FROM movies"
+        ).fetchone()[0]
+
+        if count == 0:
+            conn.executemany("""
+            INSERT INTO movies(title, genre, year, rating)
+            VALUES (?, ?, ?, ?)
+            """, [
+                ("Живая сталь", "Фантастика", 2011, 8.2),
+                ("Трансформеры: Прайм", "Мультсериал", 2010, 8.6),
+                ("Форсаж", "Боевик", 2001, 7.8)
+            ])
+
+
+init_db()
+
+
+# МОДЕЛИ
+
+class User(BaseModel):
+    username: str = Field(min_length=3)
+    password: str = Field(min_length=6, max_length=72)
+
+
+class Movie(BaseModel):
+    title: str
+    genre: str
+    year: int
+    rating: float = 0
+
+
+class MovieUpdate(BaseModel):
+    title: Optional[str] = None
+    genre: Optional[str] = None
+    year: Optional[int] = None
+    rating: Optional[float] = None
+
+
+class WatchItem(BaseModel):
+    movie_id: int
+    watched: bool = False
+
+
+class WatchUpdate(BaseModel):
+    watched: bool
+
+
+# АВТОРИЗАЦИЯ
+
+def create_token(user_id):
+    expires = datetime.now(timezone.utc) + timedelta(days=1)
+
+    return jwt.encode(
+        {"sub": str(user_id), "exp": expires},
+        SECRET_KEY,
+        algorithm=ALGORITHM
+    )
+
+
+def get_current_user(
+    credentials: HTTPAuthorizationCredentials =
+    Depends(security)
+):
+    if credentials is None:
+        raise HTTPException(401, "Нужен токен")
+
+    try:
+        payload = jwt.decode(
+            credentials.credentials,
+            SECRET_KEY,
+            algorithms=[ALGORITHM]
+        )
+        user_id = int(payload["sub"])
+    except (JWTError, ValueError, KeyError):
+        raise HTTPException(401, "Неверный токен")
+
+    with get_db() as conn:
+        user = conn.execute(
+            "SELECT id, username FROM users WHERE id=?",
+            (user_id,)
+        ).fetchone()
+
+    if user is None:
+        raise HTTPException(401, "Пользователь не найден")
+
+    return dict(user)
+
+
+# ГЛАВНАЯ СТРАНИЦА
+
+@app.get("/", response_class=HTMLResponse)
+def home(request: Request):
+    with get_db() as conn:
+        movies = [
+            dict(row) for row in conn.execute(
+                "SELECT * FROM movies"
+            )
+        ]
+
+    return templates.TemplateResponse(
+        "index.html",
+        {"request": request, "movies": movies}
+    )
+
+
+# РЕГИСТРАЦИЯ
+
+@app.post("/register")
+def register(user: User):
+    password_hash = bcrypt.hashpw(
+        user.password.encode(),
+        bcrypt.gensalt()
+    )
+
+    try:
+        with get_db() as conn:
+            cur = conn.execute(
+                """INSERT INTO users(username, password_hash)
+                   VALUES (?, ?)""",
+                (user.username, password_hash)
+            )
+
+            user_id = cur.lastrowid
+
+    except sqlite3.IntegrityError:
+        raise HTTPException(400, "Пользователь уже существует")
+
+    return {"id": user_id, "message": "Регистрация успешна"}
+
+
+# ВХОД
+
+@app.post("/login")
+def login(user: User):
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT * FROM users WHERE username=?",
+            (user.username,)
+        ).fetchone()
+
+    if not row or not bcrypt.checkpw(
+        user.password.encode(),
+        row["password_hash"]
+    ):
+        raise HTTPException(401, "Неверный логин или пароль")
+
+    return {
+        "access_token": create_token(row["id"]),
+        "token_type": "bearer"
+    }
+
+
+# ПОЛЬЗОВАТЕЛИ
+
+@app.get("/users/me")
+def get_me(user=Depends(get_current_user)):
+    return user
+
+
+@app.delete("/users/me")
+def delete_me(user=Depends(get_current_user)):
+    with get_db() as conn:
+        conn.execute(
+            "DELETE FROM users WHERE id=?",
+            (user["id"],)
+        )
+
+    return {"message": "Аккаунт удалён"}
+
+
+# ФИЛЬМЫ: CREATE, READ
+
+@app.get("/movies")
+def get_movies():
+    with get_db() as conn:
+        return [
+            dict(row) for row in conn.execute(
+                "SELECT * FROM movies"
+            )
+        ]
+
+
+@app.get("/movies/{movie_id}")
+def get_movie(movie_id: int):
+    with get_db() as conn:
+        movie = conn.execute(
+            "SELECT * FROM movies WHERE id=?",
+            (movie_id,)
+        ).fetchone()
+
+    if not movie:
+        raise HTTPException(404, "Фильм не найден")
+
+    return dict(movie)
+
+
+# CREATE
+
+@app.post("/movies")
+def create_movie(
+    movie: Movie,
+    user=Depends(get_current_user)
+):
+    with get_db() as conn:
+        cur = conn.execute("""
+            INSERT INTO movies(title, genre, year, rating)
+            VALUES (?, ?, ?, ?)
+        """, (
+            movie.title,
+            movie.genre,
+            movie.year,
+            movie.rating
+        ))
+
+    return {"id": cur.lastrowid, "message": "Фильм добавлен"}
+
+
+# UPDATE
+
+@app.put("/movies/{movie_id}")
+def update_movie(
+    movie_id: int,
+    movie: MovieUpdate,
+    user=Depends(get_current_user)
+):
+    changes = movie.model_dump(exclude_unset=True)
+
+    if not changes:
+        raise HTTPException(400, "Нет данных для изменения")
+
+    with get_db() as conn:
+        result = conn.execute(
+            "UPDATE movies SET " +
+            ", ".join(f"{key}=?" for key in changes) +
+            " WHERE id=?",
+            [*changes.values(), movie_id]
+        )
+
+        if result.rowcount == 0:
+            raise HTTPException(404, "Фильм не найден")
+
+    return {"message": "Фильм обновлён"}
+
+
+# DELETE
+
+@app.delete("/movies/{movie_id}")
+def delete_movie(
+    movie_id: int,
+    user=Depends(get_current_user)
+):
+    with get_db() as conn:
+        result = conn.execute(
+            "DELETE FROM movies WHERE id=?",
+            (movie_id,)
+        )
+
+        if result.rowcount == 0:
+            raise HTTPException(404, "Фильм не найден")
+
+    return {"message": "Фильм удалён"}
+
+
+# СПИСОК ПРОСМОТРА
+
+@app.get("/watchlist")
+def get_watchlist(user=Depends(get_current_user)):
+    with get_db() as conn:
+        rows = conn.execute("""
+            SELECT watchlist.id, movies.title,
+                   watchlist.movie_id, watchlist.watched
+            FROM watchlist
+            JOIN movies ON movies.id=watchlist.movie_id
+            WHERE watchlist.user_id=?
+        """, (user["id"],)).fetchall()
+
+    return [dict(row) for row in rows]
+
+
+@app.post("/watchlist")
+def add_watchlist(
+    item: WatchItem,
+    user=Depends(get_current_user)
+):
+    try:
+        with get_db() as conn:
+            cur = conn.execute("""
+                INSERT INTO watchlist(user_id, movie_id, watched)
+                VALUES (?, ?, ?)
+            """, (
+                user["id"],
+                item.movie_id,
+                item.watched
+            ))
+
+    except sqlite3.IntegrityError:
+        raise HTTPException(400, "Фильм уже добавлен или не найден")
+
+    return {"id": cur.lastrowid, "message": "Добавлено в список"}
+
+
+@app.put("/watchlist/{item_id}")
+def update_watchlist(
+    item_id: int,
+    item: WatchUpdate,
+    user=Depends(get_current_user)
+):
+    with get_db() as conn:
+        result = conn.execute("""
+            UPDATE watchlist SET watched=?
+            WHERE id=? AND user_id=?
+        """, (
+            item.watched,
+            item_id,
+            user["id"]
+        ))
+
+        if result.rowcount == 0:
+            raise HTTPException(404, "Запись не найдена")
+
+    return {"message": "Статус обновлён"}
+
+
+@app.delete("/watchlist/{item_id}")
+def delete_watchlist(
+    item_id: int,
+    user=Depends(get_current_user)
+):
+    with get_db() as conn:
+        result = conn.execute("""
+            DELETE FROM watchlist
+            WHERE id=? AND user_id=?
+        """, (item_id, user["id"]))
+
+        if result.rowcount == 0:
+            raise HTTPException(404, "Запись не найдена")
+
+    return {"message": "Удалено из списка"}
